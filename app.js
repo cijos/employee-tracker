@@ -1,0 +1,319 @@
+'use strict';
+const $ = s => document.querySelector(s);
+const STALE = 180; // seconds without a location
+
+/** Build an element. Text is always set as text, never as HTML. */
+function el(tag, props = {}, ...kids) {
+  const e = Object.assign(document.createElement(tag), props);
+  e.append(...kids.filter(k => k !== null && k !== undefined && k !== false));
+  return e;
+}
+const fmt = (ts, o) => new Intl.DateTimeFormat('en-IN', { timeZone: 'Asia/Kolkata', ...o }).format(ts * 1000);
+const clock = ts => fmt(ts, { hour: '2-digit', minute: '2-digit', hour12: false });
+const today = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
+
+let toastTimer;
+function toast(msg) {
+  $('#toast').textContent = msg;
+  $('#toast').classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => $('#toast').classList.remove('show'), 4000);
+}
+
+// the same files are served by the Pi and by GitHub Pages; the data always comes from the Pi
+const API = location.hostname === 'cijos.github.io' ? 'https://raspberrypi.tail45ab80.ts.net/staff/api/' : 'api/';
+const KEY = 'staff_admin';
+
+async function api(path, body, raw) {
+  let r;
+  const headers = {}, token = localStorage.getItem(KEY);
+  if (token && path !== 'login') headers.Authorization = 'Bearer ' + token;
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  try {
+    r = await fetch(API + path, body === undefined ? { headers } : { method: 'POST', headers, body: JSON.stringify(body) });
+  } catch { throw new Error('No connection to the server'); }
+  if (raw && r.ok) return r.blob();
+  const j = await r.json().catch(() => ({}));
+  if (r.status === 401 && path !== 'login') showLogin();
+  if (!r.ok) throw new Error(j.error || 'Server error');
+  return j;
+}
+/** Run an action and show any error. */
+const act = fn => async ev => { ev?.preventDefault?.(); try { await fn(ev); } catch (e) { toast(e.message); } };
+
+// ---------------------------------------------------------------- login, tabs
+let tab = 'map', timer;
+function showLogin() {
+  localStorage.removeItem(KEY);
+  clearTimeout(timer);
+  $('#app').hidden = true;
+  $('#login').hidden = false;
+}
+$('#login').onsubmit = act(async () => {
+  const f = $('#login');
+  const r = await api('login', { user: f.user.value.trim(), password: f.password.value });
+  localStorage.setItem(KEY, r.token);
+  f.password.value = '';
+  start();
+});
+$('#logout').onclick = act(async () => { await api('logout', {}); showLogin(); });
+
+const loaders = { map: () => { map?.invalidateSize(); }, attendance: loadAttendance, staff: loadStaff, settings: loadStaff };
+function show(name) {
+  tab = name;
+  for (const b of document.querySelectorAll('nav button')) b.classList.toggle('on', b.dataset.tab === name);
+  for (const m of document.querySelectorAll('main')) m.hidden = m.id !== 'tab-' + name;
+  act(loaders[name])();
+}
+document.querySelectorAll('nav button').forEach(b => { b.onclick = () => show(b.dataset.tab); });
+
+// ------------------------------------------------------------------- live map
+let map, fitted = false;
+const pins = new Map();
+
+function pinIcon(cls, label, lift = 0) {
+  return L.divIcon({ className: '', iconSize: [0, 0],
+    html: el('div', { className: 'pin ' + cls }, el('b', {}, el('span', { textContent: label })), el('i', { className: lift ? "line" : "", style: lift ? `height:${6 + lift}px` : "" })) });
+}
+/** Raise the labels of people standing close together, so that all stay readable. */
+function stack() {
+  const placed = [];
+  for (const p of pins.values()) {
+    const at = map.latLngToContainerPoint(p.getLatLng()), w = 12 + p.label.length * 4.5;
+    let y = at.y;
+    for (let hit; (hit = placed.find(q => Math.abs(q.x - at.x) < q.w + w && Math.abs(q.y - y) < 25));) y = hit.y - 26;
+    placed.push({ x: at.x, y, w });
+    const lift = Math.round(at.y - y), sig = p.cls + p.label + lift;
+    if (p.sig !== sig) { p.sig = sig; p.setIcon(pinIcon(p.cls, p.label, lift)); }
+  }
+}
+function state(s, now) {
+  if (!s.loc) return ['stale', s.phone ? 'No location yet' : 'No phone'];
+  if (now - s.loc.ts > STALE) return ['stale', 'Last seen ' + ago(now - s.loc.ts)];
+  if (s.loc.unsure) return ['stale', 'GPS unsure'];
+  return s.loc.office ? ['in', 'In office'] : ['away', 'Away'];
+}
+function ago(s) {
+  if (s < 60) return s + ' s ago';
+  if (s < 3600) return Math.floor(s / 60) + ' min ago';
+  return s < 86400 ? Math.floor(s / 3600) + ' h ago' : Math.floor(s / 86400) + ' d ago';
+}
+const far = m => m < 1000 ? m + ' m' : (m / 1000).toFixed(1) + ' km';
+
+async function poll() {
+  clearTimeout(timer);
+  let ok = true;
+  try { draw(await api('live')); }
+  catch (e) { ok = $('#login').hidden; $('#summary').textContent = e.message; }
+  if (ok) timer = setTimeout(poll, document.hidden ? 30000 : 5000);
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden && !$('#app').hidden) poll(); });
+
+function draw(d) {
+  $('#pending').hidden = !d.pending;
+  $('#pending').textContent = d.pending;
+  if (!map) {
+    map = L.map('map').setView([d.office.lat, d.office.lon], 17);
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19,
+      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors' }).addTo(map);
+    map.on('zoomend', stack);
+    L.circle([d.office.lat, d.office.lon], { radius: d.office.radius, color: '#14804a', weight: 2, fillOpacity: .12 }).addTo(map);
+    L.marker([d.office.lat, d.office.lon], { icon: pinIcon('office', 'Office'), interactive: false, keyboard: false }).addTo(map);
+  }
+  const seen = new Set(), pts = [[d.office.lat, d.office.lon]];
+  const count = { in: 0, away: 0, stale: 0 };
+  const rows = d.staff.map(s => {
+    const [cls, label] = state(s, d.now);
+    count[cls]++;
+    if (s.loc) {
+      const at = [s.loc.lat, s.loc.lon];
+      seen.add(s.id); pts.push(at);
+      let p = pins.get(s.id);
+      if (!p) { p = L.marker(at, { title: s.name, icon: pinIcon(cls, s.emp_id) }).addTo(map); pins.set(s.id, p); }
+      p.setLatLng(at);
+      p.cls = cls; p.label = s.emp_id;
+      const pop = el('div', {}, el('strong', { textContent: s.name }), el('div', { textContent: `${label}, ${far(s.loc.dist)} from office` }),
+        el('div', { textContent: `${clock(s.loc.ts)}, accurate to ${Math.round(s.loc.acc)} m` }));
+      p.getPopup() ? p.setPopupContent(pop) : p.bindPopup(pop);
+    }
+    return person(s, d, cls, label);
+  });
+  for (const [id, p] of pins) if (!seen.has(id)) { p.remove(); pins.delete(id); }
+  stack();
+  if (!fitted && pts.length > 1) { fitted = true; map.fitBounds(pts, { padding: [60, 60], maxZoom: 17 }); }
+  // keep keyboard focus across the redraw
+  const key = document.activeElement?.dataset?.key;
+  $('#people').replaceChildren(...rows);
+  if (key) document.querySelector(`[data-key="${CSS.escape(key)}"]`)?.focus();
+  $('#summary').textContent = `${count.in} in office, ${count.away} away, ${count.stale} no signal` +
+    (d.working ? '' : '. Outside work hours: showing last known places.');
+}
+
+function person(s, d, cls, label) {
+  const a = s.att;
+  const name = el('button', { className: 'name', textContent: `${s.name} (${s.emp_id})` });
+  name.dataset.key = 'n' + s.id;
+  name.onclick = () => { if (s.loc) { map.setView([s.loc.lat, s.loc.lon], 17); pins.get(s.id)?.openPopup(); } };
+  const bits = [s.kind === 'field' ? 'Field' : 'Office', 'Attendance: ' + a.status];
+  if (a.in) bits.push('in ' + clock(a.in.ts));
+  if (a.out) bits.push('out ' + clock(a.out.ts));
+  const bits2 = [];
+  if (s.loc) bits2.push(far(s.loc.dist) + ' from office', 'updated ' + ago(Math.max(0, d.now - s.loc.ts)));
+  if (s.battery !== null) bits2.push('battery ' + s.battery + '%');
+  const bar = el('div', { className: 'bar' });
+  const fast = (secs, text) => {
+    const b = el('button', { textContent: text });
+    b.dataset.key = 'f' + s.id + '-' + secs;
+    b.onclick = act(async () => { await api('fast', { id: s.id, secs }); await poll(); });
+    return b;
+  };
+  if (s.fast) {
+    const l = s.fast.left;
+    bar.append(el('span', { textContent: l === null ? `Asking for every ${s.fast.secs} s…`
+      : `Every ${s.fast.secs} s, ${Math.floor(l / 60)}:${String(l % 60).padStart(2, '0')} left` }), fast(0, 'Stop'));
+  } else if (d.working && s.phone) bar.append(el('span', { className: 'muted', textContent: 'Refresh every' }), fast(5, '5 s'), fast(10, '10 s'));
+  if (s.phone) {
+    if (s.locate?.waiting) bar.append(el('span', { textContent: d.working ? 'Checking location…' : 'Checking location, can take 5 minutes…' }));
+    else {
+      const b = el('button', { textContent: 'Check location now' });
+      b.dataset.key = 'l' + s.id;
+      b.onclick = act(async () => { await api('locate', { id: s.id }); await poll(); });
+      bar.append(b);
+      if (s.locate) bar.append(el('span', { className: 'warn', textContent: `No answer to the ${clock(s.locate.ts)} check` }));
+    }
+  }
+  return el('div', { className: 'person' },
+    el('div', { className: 'top' }, name, el('span', { className: 'state ' + cls, textContent: label })),
+    el('div', { className: 'muted', textContent: bits.join(' · ') }),
+    bits2.length > 0 && el('div', { className: 'muted', textContent: bits2.join(' · ') }),
+    (s.loc?.mock || a.flags.length > 0) && el('div', { className: 'warn', textContent: a.flags.join(', ') || 'Fake GPS' }),
+    bar.childNodes.length > 0 && bar);
+}
+
+// ----------------------------------------------------------------- attendance
+const CLS = { 'Present': 's-present', 'Field duty': 's-field', 'Away': 's-away', 'No signal': 's-nosignal' };
+const SHORT = { 'Present': 'P', 'Field duty': 'F', 'Away': 'A', 'No signal': 'N', 'Holiday': 'H', 'Day off': 'O', 'Not started': '·', '-': '' };
+let mode = 'day';
+$('#by-day').onclick = () => { mode = 'day'; act(loadAttendance)(); };
+$('#by-month').onclick = () => { mode = 'month'; act(loadAttendance)(); };
+$('#day').onchange = $('#month').onchange = act(loadAttendance);
+
+function punch(x) {
+  if (!x) return '-';
+  const where = x.office === null ? '' : x.office ? ', office' : ', away';
+  return `${clock(x.ts)} (${x.how}${where})`;
+}
+async function loadAttendance() {
+  $('#day').value ||= today();
+  $('#month').value ||= today().slice(0, 7);
+  $('#day').max = today();
+  const month = mode === 'month';
+  $('#by-day').classList.toggle('on', !month);
+  $('#by-month').classList.toggle('on', month);
+  $('#day').hidden = month;
+  $('#month').hidden = $('#legend').hidden = !month;
+  const t = $('#att'), m = month ? $('#month').value : $('#day').value.slice(0, 7);
+  $('#csv').onclick = act(async () => {
+    const url = URL.createObjectURL(await api('month.csv?m=' + m, undefined, true));
+    el('a', { href: url, download: `attendance-${m}.csv` }).click();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  });
+  const row = (tag, ...c) => el('tr', {}, ...c.map(x => x instanceof Node ? x : el(tag, { textContent: x })));
+  if (month) {
+    const r = await api('month?m=' + m);
+    t.className = 'grid';
+    t.replaceChildren(row('th', 'Employee', ...r.days.map(d => +d.slice(8)), 'Days'), ...r.rows.map(p => {
+      let n = 0;
+      const cells = r.days.map(d => {
+        const a = p.days[d];
+        if (a.in) n++;
+        return el('td', { className: CLS[a.status] || 's-off', textContent: SHORT[a.status] + (a.flags.length ? '•' : ''),
+          title: [`${d}: ${a.status}`, a.in && 'In ' + punch(a.in), a.out && 'Out ' + punch(a.out), ...a.flags].filter(Boolean).join('\n') });
+      });
+      return row('td', `${p.name} (${p.emp_id})`, ...cells, n);
+    }));
+  } else {
+    const d = $('#day').value, r = await api('day?d=' + d);
+    t.className = '';
+    t.replaceChildren(row('th', 'ID', 'Name', 'Type', 'Status', 'In', 'Out', 'Notes'), ...r.rows.map(p => {
+      const a = p.days[d];
+      return row('td', p.emp_id, p.name, p.kind === 'field' ? 'Field' : 'Office',
+        el('td', { className: CLS[a.status] || 's-off', textContent: a.status }), punch(a.in), punch(a.out),
+        el('td', { className: 'notes warn', textContent: a.flags.join(', ') }));
+    }));
+  }
+}
+
+// ------------------------------------------------------------ staff, settings
+async function loadStaff() {
+  const r = await api('staff');
+  const device = (d, action) => act(async () => { await api('device', { id: d.id, action }); await loadStaff(); poll(); });
+  const reqs = [];
+  const rows = r.staff.map(s => {
+    for (const d of s.devices.filter(d => d.status === 'pending')) {
+      reqs.push(el('div', { className: 'request' }, el('span', { className: 'code', textContent: d.code }),
+        el('span', { textContent: `${s.name} (${s.emp_id}) on ${d.model || 'a phone'}, ${clock(d.created)}. Approve only if the phone shows this code.` }),
+        el('button', { className: 'primary', textContent: 'Approve', onclick: device(d, 'approve') }),
+        el('button', { textContent: 'Reject', onclick: device(d, 'remove') })));
+    }
+    const phone = s.devices.find(d => d.status === 'approved');
+    const reset = el('button', { textContent: 'Reset phone' });
+    reset.onclick = () => {                               // second click confirms
+      if (reset.textContent === 'Reset phone') reset.textContent = 'Really reset?';
+      else device(phone, 'remove')();
+    };
+    return el('tr', { className: s.active ? '' : 'inactive' },
+      ...[s.emp_id, s.name, s.kind === 'field' ? 'Field' : 'Office', s.active ? 'Active' : 'Inactive',
+        phone ? phone.model || 'Phone' : 'Not logged in'].map(x => el('td', { textContent: x })),
+      el('td', {}, el('div', { className: 'bar', style: 'margin:0;flex-wrap:nowrap' }, el('button', { textContent: 'Edit', onclick: () => edit(s) }), phone && reset)));
+  });
+  $('#requests').replaceChildren(...reqs);
+  $('#stafflist').replaceChildren(el('tr', {}, ...['ID', 'Name', 'Type', 'Status', 'Phone', ''].map(x => el('th', { textContent: x }))), ...rows);
+  $('#holidays').replaceChildren(...Object.entries(r.holidays).map(([day, note]) => el('li', {},
+    el('span', { textContent: fmt(Date.parse(day) / 1000, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' }) + (note ? ': ' + note : '') }),
+    el('button', { textContent: 'Remove', onclick: act(async () => { await api('holiday', { day, remove: true }); await loadStaff(); }) }))));
+}
+
+let editing;
+function edit(s) {
+  editing = s;
+  const f = $('#edit form');
+  $('#edit h2').textContent = s ? 'Edit employee' : 'Add employee';
+  f.emp_id.value = s?.emp_id ?? '';
+  f.elements.name.value = s?.name ?? '';
+  f.kind.value = s?.kind ?? 'field';
+  f.active.checked = s ? !!s.active : true;
+  $('#edit').showModal();
+}
+$('#add').onclick = () => edit(null);
+$('#cancel').onclick = () => $('#edit').close();
+$('#edit form').onsubmit = act(async () => {
+  const f = $('#edit form');
+  await api('staff', { id: editing?.id, emp_id: f.emp_id.value, name: f.elements.name.value, kind: f.kind.value, active: f.active.checked });
+  $('#edit').close();
+  await loadStaff();
+  poll();
+});
+$('#holiday').onsubmit = act(async () => {
+  const f = $('#holiday');
+  await api('holiday', { day: f.day.value, note: f.note.value });
+  f.reset();
+  await loadStaff();
+});
+$('#password').onsubmit = act(async () => {
+  const f = $('#password');
+  await api('password', { old: f.old.value, new: f.elements.new.value });
+  f.reset();
+  toast('Password changed. Please log in again.');
+  showLogin();
+});
+
+async function start() {
+  try { await api('staff'); } catch (e) { if ($('#login').hidden) { toast(e.message); setTimeout(start, 5000); } return; }
+  $('#login').hidden = true;
+  $('#app').hidden = false;
+  show(tab);
+  await poll();
+}
+setInterval(() => { if (!$('#app').hidden && tab === 'staff' && !$('#edit').open && !document.activeElement?.closest('table')) act(loadStaff)(); }, 10000);
+start();
