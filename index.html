@@ -24,6 +24,7 @@
     <strong>Employee Tracker</strong>
     <nav>
       <button data-tab="map">Live map</button>
+      <button data-tab="history">History</button>
       <button data-tab="attendance">Attendance</button>
       <button data-tab="staff">Staff <span id="pending" class="badge" hidden></span></button>
       <button data-tab="settings">Settings</button>
@@ -35,6 +36,20 @@
     <aside>
       <p id="summary" class="muted"></p>
       <div id="people"></div>
+    </aside>
+  </main>
+
+  <main id="tab-history" class="split" hidden>
+    <div id="hmap"></div>
+    <aside>
+      <div id="hpick">
+        <select id="hwho" aria-label="Employee"></select>
+        <select id="hday" aria-label="Day"></select>
+        <button id="hreload">Refresh</button>
+      </div>
+      <div id="hscrub" hidden><input id="htime" type="range" step="1" aria-label="Time of day"><output id="hat"></output></div>
+      <p id="hsum" class="muted"></p>
+      <ol id="hlist"></ol>
     </aside>
   </main>
 

@@ -58,7 +58,7 @@ $('#login').onsubmit = act(async () => {
 });
 $('#logout').onclick = act(async () => { await api('logout', {}); showLogin(); });
 
-const loaders = { map: () => { map?.invalidateSize(); }, attendance: loadAttendance, staff: loadStaff, settings: loadStaff };
+const loaders = { map: () => { map?.invalidateSize(); }, history: loadHistory, attendance: loadAttendance, staff: loadStaff, settings: loadStaff };
 function show(name) {
   tab = name;
   for (const b of document.querySelectorAll('nav button')) b.classList.toggle('on', b.dataset.tab === name);
@@ -109,7 +109,10 @@ async function poll() {
 }
 document.addEventListener('visibilitychange', () => { if (!document.hidden && !$('#app').hidden) poll(); });
 
+let people = [], office;
 function draw(d) {
+  people = d.staff;
+  office = d.office;
   $('#pending').hidden = !d.pending;
   $('#pending').textContent = d.pending;
   if (!map) {
@@ -172,6 +175,10 @@ function person(s, d, cls, label) {
     bar.append(el('span', { textContent: l === null ? `Asking for every ${s.fast.secs} s…`
       : `Every ${s.fast.secs} s, ${Math.floor(l / 60)}:${String(l % 60).padStart(2, '0')} left` }), fast(0, 'Stop'));
   } else if (d.working && s.phone) bar.append(el('span', { className: 'muted', textContent: 'Refresh every' }), fast(5, '5 s'), fast(10, '10 s'));
+  const h = el('button', { textContent: 'History' });
+  h.dataset.key = 'h' + s.id;
+  h.onclick = () => { hist.id = s.id; hist.day = today(); show('history'); };
+  bar.append(h);
   if (s.phone) {
     if (s.locate?.waiting) bar.append(el('span', { textContent: d.working ? 'Checking location…' : 'Checking location, can take 5 minutes…' }));
     else {
@@ -189,6 +196,114 @@ function person(s, d, cls, label) {
     (s.loc?.mock || a.flags.length > 0) && el('div', { className: 'warn', textContent: a.flags.join(', ') || 'Fake GPS' }),
     bar.childNodes.length > 0 && bar);
 }
+
+// -------------------------------------------------------------------- history
+const hist = { id: null, day: null, points: [], seq: 0 };
+let hmap, hlayer, hdot;
+$('#hwho').onchange = () => { hist.id = +$('#hwho').value; act(loadHistory)(); };
+$('#hday').onchange = () => { hist.day = $('#hday').value; act(loadHistory)(); };
+$('#hreload').onclick = act(loadHistory);
+
+function span(a, b) {
+  const m = Math.round((b - a) / 60);
+  return m < 60 ? m + ' min' : Math.floor(m / 60) + ' h ' + (m % 60 ? m % 60 + ' min' : '');
+}
+async function loadHistory() {
+  if (!people.length) people = (await api('live')).staff;
+  if (!people.length) { $('#hsum').textContent = 'Add an employee first.'; return; }
+  if (!people.some(p => p.id === hist.id)) hist.id = people[0].id;
+  hist.day ||= today();
+  const seq = ++hist.seq;
+  let r;
+  try { r = await api(`history?id=${hist.id}&d=${hist.day}`); }
+  catch (e) {
+    if (hist.day !== today()) { hist.day = today(); return loadHistory(); }      // that day has just been removed
+    throw e;
+  }
+  if (seq !== hist.seq) return;                          // a newer choice was made meanwhile
+  $('#hwho').replaceChildren(...people.map(p => el('option', { value: p.id, textContent: `${p.name} (${p.emp_id})` })));
+  $('#hwho').value = hist.id;
+  $('#hday').replaceChildren(...r.days.slice().reverse().map(d => el('option', { value: d.day,
+    textContent: (d.day === today() ? 'Today' : fmt(Date.parse(d.day) / 1000, { weekday: 'short', day: 'numeric', month: 'short' })) + (d.off ? ' (off)' : '') })));
+  $('#hday').value = hist.day;
+
+  if (!hmap) {
+    hmap = L.map('hmap').setView([office?.lat ?? 10.46502, office?.lon ?? 76.2580147], 15);
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19,
+      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors' }).addTo(hmap);
+    if (office) {
+      L.circle([office.lat, office.lon], { radius: office.radius, color: '#14804a', weight: 2, fillOpacity: .12 }).addTo(hmap);
+      L.marker([office.lat, office.lon], { icon: pinIcon('office', 'Office'), interactive: false, keyboard: false }).addTo(hmap);
+    }
+    hlayer = L.layerGroup().addTo(hmap);
+  }
+  hmap.invalidateSize();
+  hlayer.clearLayers();
+  hdot = null;
+  hist.points = r.points;
+
+  // the route: solid where locations came in, dotted across gaps
+  let line = [];
+  const flush = () => { if (line.length > 1) L.polyline(line, { color: '#1d5fb8', weight: 4, opacity: .8 }).addTo(hlayer); };
+  r.points.forEach((p, i) => {
+    const prev = r.points[i - 1];
+    if (prev && p[0] - prev[0] > 600) {
+      flush();
+      L.polyline([[prev[1], prev[2]], [p[1], p[2]]], { color: '#6b7280', weight: 3, dashArray: '3 8' }).addTo(hlayer);
+      line = [];
+    }
+    line.push([p[1], p[2]]);
+  });
+  flush();
+
+  let n = 0;
+  $('#hlist').replaceChildren(...r.segments.map(s => {
+    const when = s.from === s.to ? clock(s.from) : `${clock(s.from)} to ${clock(s.to)} (${span(s.from, s.to)})`;
+    const li = el('li', { className: s.type });
+    if (s.type === 'move') li.append(el('div', { textContent: 'Travelled ' + far(s.metres) }));
+    else if (s.type === 'gap') li.append(el('div', { className: 'muted', textContent: 'No location received' }));
+    else {
+      const cls = s.office ? 'in' : 'away', k = ++n, title = s.office ? 'Office' : far(s.dist) + ' from office';
+      const m = L.marker([s.lat, s.lon], { icon: pinIcon(cls, String(k)), title: `${k}. ${title}, ${when}` }).addTo(hlayer);
+      m.bindPopup(el('div', {}, el('strong', { textContent: title }), el('div', { textContent: when })));
+      li.append(el('span', { className: 'num ' + cls }, el('span', { textContent: k })),
+        el('button', { className: 'name', textContent: title, onclick: () => { hmap.setView([s.lat, s.lon], 17); m.openPopup(); scrub(s.from); } }),
+        ' ', el('a', { href: `https://www.google.com/maps?q=${s.lat.toFixed(6)},${s.lon.toFixed(6)}`, target: '_blank', rel: 'noreferrer', textContent: 'Map' }));
+    }
+    li.append(el('div', { className: 'muted', textContent: when }));
+    return li;
+  }));
+
+  const a = r.att, bits = [a.status];
+  if (a.in) bits.push('in ' + clock(a.in.ts));
+  if (a.out) bits.push('out ' + clock(a.out.ts));
+  if (r.points.length) bits.push('travelled ' + far(r.metres));
+  $('#hsum').textContent = r.points.length ? bits.join(' · ') : 'No locations on this day. ' + bits.join(' · ');
+  const t = $('#htime');
+  $('#hscrub').hidden = r.points.length < 2;
+  if (r.points.length) {
+    t.min = 0;
+    t.max = r.points.length - 1;
+    hmap.fitBounds(r.points.map(p => [p[1], p[2]]), { padding: [60, 60], maxZoom: 17 });
+    scrub(r.points.at(-1)[0]);
+  }
+}
+/** Move the dot to where the employee was at a time. */
+function scrub(ts) {
+  const i = hist.points.findIndex(p => p[0] >= ts);
+  $('#htime').value = i < 0 ? hist.points.length - 1 : i;
+  moveDot();
+}
+function moveDot() {
+  const p = hist.points[+$('#htime').value];
+  if (!p) return;
+  $('#hat').textContent = 'At ' + clock(p[0]);
+  $('#htime').setAttribute('aria-valuetext', clock(p[0]));
+  if (hdot) hdot.setLatLng([p[1], p[2]]);
+  else hdot = L.circleMarker([p[1], p[2]], { radius: 8, color: '#fff', weight: 3, fillColor: '#b42318', fillOpacity: 1 }).addTo(hlayer);
+  hdot.bringToFront();
+}
+$('#htime').oninput = () => { moveDot(); if (hdot) hmap.panInside(hdot.getLatLng(), { padding: [40, 40] }); };
 
 // ----------------------------------------------------------------- attendance
 const CLS = { 'Present': 's-present', 'Field duty': 's-field', 'Away': 's-away', 'No signal': 's-nosignal' };
