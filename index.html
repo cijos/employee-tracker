@@ -6,14 +6,14 @@
 <meta name="robots" content="noindex">
 <meta name="referrer" content="strict-origin-when-cross-origin">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' https://raspberrypi.tail45ab80.ts.net; img-src 'self' data: https://tile.openstreetmap.org; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'self'">
-<title>Staff Tracker</title>
+<title>Employee Tracker</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="leaflet/leaflet.css">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <form id="login" hidden>
-  <h1>Staff Tracker</h1>
+  <h1>Employee Tracker</h1>
   <label>User <input name="user" value="admin" autocomplete="username" required></label>
   <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
   <button class="primary">Log in</button>
@@ -21,7 +21,7 @@
 
 <div id="app" hidden>
   <header>
-    <strong>Staff Tracker</strong>
+    <strong>Employee Tracker</strong>
     <nav>
       <button data-tab="map">Live map</button>
       <button data-tab="attendance">Attendance</button>
@@ -50,7 +50,7 @@
 
   <main id="tab-staff" hidden>
     <div class="bar"><button id="add" class="primary">Add employee</button>
-      <span class="muted">Phone app: <a href="app.apk">download the APK</a></span></div>
+      <span class="muted">Phone app: <a href="app.apk" download="employee-tracker.apk">download the APK</a></span></div>
     <div id="requests"></div>
     <div class="scroll"><table id="stafflist"></table></div>
   </main>
