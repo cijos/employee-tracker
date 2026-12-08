@@ -257,6 +257,7 @@ async function loadHistory() {
   flush();
 
   let n = 0;
+  const unnamed = [];
   $('#hlist').replaceChildren(...r.segments.map(s => {
     const when = s.from === s.to ? clock(s.from) : `${clock(s.from)} to ${clock(s.to)} (${span(s.from, s.to)})`;
     const li = el('li', { className: s.type });
@@ -265,10 +266,12 @@ async function loadHistory() {
     else {
       const cls = s.office ? 'in' : 'away', k = ++n, title = s.office ? 'Office' : far(s.dist) + ' from office';
       const m = L.marker([s.lat, s.lon], { icon: pinIcon(cls, String(k)), title: `${k}. ${title}, ${when}` }).addTo(hlayer);
-      m.bindPopup(el('div', {}, el('strong', { textContent: title }), el('div', { textContent: when })));
+      const place = el('span', { className: 'muted' }), place2 = el('div');
+      if (!s.office) unnamed.push({ s, place, place2 });
+      m.bindPopup(el('div', {}, el('strong', { textContent: title }), place2, el('div', { textContent: when })));
       li.append(el('span', { className: 'num ' + cls }, el('span', { textContent: k })),
         el('button', { className: 'name', textContent: title, onclick: () => { hmap.setView([s.lat, s.lon], 17); m.openPopup(); scrub(s.from); } }),
-        ' ', el('a', { href: `https://www.google.com/maps?q=${s.lat.toFixed(6)},${s.lon.toFixed(6)}`, target: '_blank', rel: 'noreferrer', textContent: 'Map' }));
+        ' ', place, ' ', el('a', { href: `https://www.google.com/maps?q=${s.lat.toFixed(6)},${s.lon.toFixed(6)}`, target: '_blank', rel: 'noreferrer', textContent: 'Map' }));
     }
     li.append(el('div', { className: 'muted', textContent: when }));
     return li;
@@ -286,6 +289,17 @@ async function loadHistory() {
     t.max = r.points.length - 1;
     hmap.fitBounds(r.points.map(p => [p[1], p[2]]), { padding: [60, 60], maxZoom: 17 });
     scrub(r.points.at(-1)[0]);
+  }
+  nameStops(unnamed, seq);
+}
+/** Fill in place names one by one; the timeline is usable meanwhile. */
+async function nameStops(list, seq) {
+  for (const { s, place, place2 } of list) {
+    if (seq !== hist.seq || tab !== 'history') return;
+    try {
+      const { name } = await api('place', { lat: s.lat, lon: s.lon });
+      if (name) { place.textContent = `(${name})`; place2.textContent = name; }
+    } catch { return; }
   }
 }
 /** Move the dot to where the employee was at a time. */
